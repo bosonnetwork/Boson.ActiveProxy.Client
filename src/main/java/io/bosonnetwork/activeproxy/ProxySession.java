@@ -49,6 +49,7 @@ import io.bosonnetwork.crypto.CryptoException;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.utils.MonotonicClock;
 import io.bosonnetwork.vertx.BosonVerticle;
+import io.bosonnetwork.vertx.ContextualFuture;
 
 class ProxySession extends BosonVerticle {
 	// The super node serves every named endpoint over HTTPS, terminating TLS in its reverse proxy;
@@ -369,7 +370,7 @@ class ProxySession extends BosonVerticle {
 		if (config.getServiceHost() == null || config.getServicePort() == 0) {
 			Node node = requireInitialized(this.node, "node");
 			log.info("Looking up service peer {} ...", config.getServicePeerId());
-			return Future.fromCompletionStage(node.findPeer(config.getServicePeerId())).compose(p -> {
+			return ContextualFuture.toVertxFuture(node.findPeer(config.getServicePeerId())).compose(p -> {
 				if (p.isEmpty()) {
 					log.error("Service peer not found {}", config.getServicePeerId());
 					return Future.failedFuture("Service peer not found: " + config.getServicePeerId());
