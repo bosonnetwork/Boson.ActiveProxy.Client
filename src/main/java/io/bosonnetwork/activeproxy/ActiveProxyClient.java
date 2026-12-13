@@ -37,6 +37,7 @@ import org.slf4j.LoggerFactory;
 
 import io.bosonnetwork.Node;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
 /**
  * Entry point for the Boson Active Proxy client.
@@ -119,9 +120,9 @@ public class ActiveProxyClient {
 	/**
 	 * Starts the client and brings up the tunnel to the Active Proxy super node.
 	 * <p>
-	 * This resolves the service peer (via DHT when no fixed host/port is configured), deploys the
+	 * This resolves the service peer (via DHT when no fixed host/port is configured), starts the
 	 * internal session, and begins the authentication handshake. The returned future completes once
-	 * the session has been deployed; the tunnel may continue to (re)connect afterward, with status
+	 * the session has started; the tunnel may continue to (re)connect afterward, with status
 	 * reported through registered {@link ConnectionStatusListener}s.
 	 * <p>
 	 * Calling {@code start()} on an already-started client is a no-op and returns a succeeded future.
@@ -132,25 +133,33 @@ public class ActiveProxyClient {
 		if (!started.compareAndSet(false, true))
 			return ContextualFuture.succeededFuture();
 
-		ProxySession s = new ProxySession(node, config);
+		ProxySession s;
+		try {
+			s = new ProxySession(VertxContext.ofNew(vertx), node, config);
+		} catch (Throwable t) {
+			started.set(false);
+			throw t;
+		}
 		s.setConnectionListener(connectionStatusListener);
+		this.session = s;
 
-		Future<Void> deployFuture = vertx.deployVerticle(s).andThen(ar -> {
-			if (ar.succeeded()) {
-				this.session = s;
-			} else {
-				s.close();
-				started.set(false);
+		Future<Void> startFuture = s.start().andThen(ar -> {
+			if (ar.failed()) {
+				if (this.session == s) {
+					this.session = null;
+					started.set(false);
+				}
+				s.stop();
 			}
-		}).mapEmpty();
+		});
 
-		return ContextualFuture.of(deployFuture);
+		return ContextualFuture.ofCaller(startFuture);
 	}
 
 	/**
 	 * Stops the client and tears down the tunnel.
 	 * <p>
-	 * Undeploys the internal session, closes all connections, and releases cryptographic resources.
+	 * Stops the internal session, closes all connections, and releases cryptographic resources.
 	 * Calling {@code stop()} on a client that is not started is a no-op and returns a succeeded
 	 * future.
 	 *
@@ -161,16 +170,11 @@ public class ActiveProxyClient {
 			return ContextualFuture.succeededFuture();
 
 		ProxySession s = session;
+		session = null;
 		if (s == null)
-			return ContextualFuture.failedFuture(new IllegalStateException("Client is not running"));
+			return ContextualFuture.succeededFuture();
 
-		Future<Void> future = vertx.undeploy(s.deploymentID())
-				.compose(na -> {
-					session = null;
-					return s.close();
-				});
-
-		return ContextualFuture.of(future);
+		return ContextualFuture.ofCaller(s.stop());
 	}
 
 	/**

@@ -1,12 +1,8 @@
 package io.bosonnetwork.activeproxy;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-
 import java.net.InetAddress;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
@@ -14,17 +10,20 @@ import io.vertx.core.buffer.Buffer;
 import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetServer;
 import io.vertx.core.net.NetSocket;
+import io.vertx.junit5.VertxExtension;
+import io.vertx.junit5.VertxTestContext;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import io.vertx.junit5.VertxExtension;
-import io.vertx.junit5.VertxTestContext;
 
 import io.bosonnetwork.CryptoContext;
 import io.bosonnetwork.crypto.CryptoBox;
+import io.bosonnetwork.vertx.VertxContext;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * Tests {@link ProxyConnection#proxyHandler(io.vertx.core.buffer.Buffer)} framing over a real
@@ -64,9 +63,9 @@ class ProxyConnectionFramingTest {
 		server.listen(0, "127.0.0.1").onComplete(ctx.succeeding(srv -> {
 			NetClient client = vertx.createNetClient();
 			client.connect(srv.actualPort(), "127.0.0.1").onComplete(ctx.succeeding(sock -> {
-				Context c = vertx.getOrCreateContext();
+				VertxContext c = VertxContext.ofCurrentOrNew(vertx);
 				// Construction wires the proxy-socket handlers; nothing else to hold onto.
-				new ProxyConnection(1, c, null, null, sock, handler);
+				new ProxyConnection(c, 1, null, null, sock, handler);
 			}));
 		}));
 	}

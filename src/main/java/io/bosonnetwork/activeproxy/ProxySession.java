@@ -25,6 +25,8 @@ package io.bosonnetwork.activeproxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -48,10 +50,9 @@ import io.bosonnetwork.crypto.CryptoBox;
 import io.bosonnetwork.crypto.CryptoException;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.utils.MonotonicClock;
-import io.bosonnetwork.vertx.BosonVerticle;
-import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
-class ProxySession extends BosonVerticle {
+class ProxySession {
 	// The super node serves every named endpoint over HTTPS, terminating TLS in its reverse proxy;
 	// the name it hands back carries no scheme of its own.
 	private static final String NAMED_ENDPOINT_SCHEME = "https";
@@ -67,7 +68,9 @@ class ProxySession extends BosonVerticle {
 	private static final int UPSTREAM_SOCKET_IDLE_TIMEOUT = 60;         // 60 seconds
 	private static final int SEND_BUFFER_SIZE = 0x7FFF;
 	private static final int RECEIVE_BUFFER_SIZE = 0x7FFF - Packet.HEADER_BYTES - CryptoBox.Nonce.BYTES - CryptoBox.MAC_BYTES;
+	private static final long NO_TIMER = -1L;
 
+	private final VertxContext context;
 	private final Id servicePeerId;
 
 	private final @Nullable Node node;
@@ -101,8 +104,11 @@ class ProxySession extends BosonVerticle {
 	private int pendingConnects;	// connections currently being dialed but not yet established
 	private final ConnectionRegistry<ProxyConnection> connections;
 
-	private long periodicCheckTimer;
+	private long periodicCheckTimer = NO_TIMER;
+	private long reconnectTimer = NO_TIMER;
+	private long danglingTimer = NO_TIMER;
 	private volatile boolean running;
+	private @Nullable Future<Void> stopFuture;
 	private long danglingTimestamp;
 	private long idleTimestamp;
 	private long lastAnnounceTimestamp;
@@ -110,7 +116,8 @@ class ProxySession extends BosonVerticle {
 
 	private static final Logger log = LoggerFactory.getLogger(ProxySession.class);
 
-	protected ProxySession(@Nullable Node node, Configuration config) {
+	protected ProxySession(VertxContext context, @Nullable Node node, Configuration config) {
+		this.context = Objects.requireNonNull(context, "context");
 		if (node == null && config.getServiceHost() == null)
 			throw new IllegalArgumentException("Either node or service host must be specified");
 
@@ -118,7 +125,12 @@ class ProxySession extends BosonVerticle {
 		this.config = config;
 
 		this.userId = config.getUserId();
-		this.deviceIdentity = new CryptoIdentity(config.getDeviceKey());
+		byte[] devicePrivateKey = config.getDeviceKey().privateKey().bytes();
+		try {
+			this.deviceIdentity = new CryptoIdentity(devicePrivateKey);
+		} finally {
+			Arrays.fill(devicePrivateKey, (byte) 0);
+		}
 		this.servicePeerId = config.getServicePeerId();
 		this.upstreamAddress = SocketAddress.inetSocketAddress(config.getUpstreamPort(), config.getUpstreamHost());
 
@@ -178,7 +190,9 @@ class ProxySession extends BosonVerticle {
 
 			@Override
 			public Future<NetSocket> connectUpstream() {
-				return requireInitialized(upstreamClient, "upstreamClient").connect(upstreamAddress);
+				if (!running || upstreamClient == null)
+					return context.failedFuture("Proxy session is not running");
+				return context.onContext(upstreamClient.connect(upstreamAddress));
 			}
 		};
 	}
@@ -214,80 +228,132 @@ class ProxySession extends BosonVerticle {
 		this.connectionStatusListener = listener;
 	}
 
-	@Override
-	protected Future<Void> deploy() {
-		Vertx vertx = requireInitialized(this.vertx, "vertx");
-		proxyClient = vertx.createNetClient(new NetClientOptions()
-				.setSsl(false)
-				.setConnectTimeout(PROXY_SOCKET_CONNECT_TIMEOUT)
-				.setTcpKeepAlive(true)
-				.setIdleTimeout(PROXY_SOCKET_IDLE_TIMEOUT)
-				.setIdleTimeoutUnit(TimeUnit.SECONDS)
-				.setSendBufferSize(SEND_BUFFER_SIZE));
+	Future<Void> start() {
+		return context.call(() -> {
+			if (stopFuture != null)
+				return context.failedFuture(new IllegalStateException("Proxy session is stopped"));
+			if (running)
+				return context.succeededFuture();
 
-		upstreamClient = vertx.createNetClient(new NetClientOptions()
-				.setSsl(false)
-				.setConnectTimeout(UPSTREAM_SOCKET_CONNECT_TIMEOUT)
-				.setTcpKeepAlive(true)
-				.setIdleTimeout(UPSTREAM_SOCKET_IDLE_TIMEOUT)
-				.setIdleTimeoutUnit(TimeUnit.SECONDS)
-				.setReceiveBufferSize(RECEIVE_BUFFER_SIZE));
+			Vertx vertx = context.vertx();
+			proxyClient = vertx.createNetClient(new NetClientOptions()
+					.setSsl(false)
+					.setConnectTimeout(PROXY_SOCKET_CONNECT_TIMEOUT)
+					.setTcpKeepAlive(true)
+					.setIdleTimeout(PROXY_SOCKET_IDLE_TIMEOUT)
+					.setIdleTimeoutUnit(TimeUnit.SECONDS)
+					.setSendBufferSize(SEND_BUFFER_SIZE));
 
-		lastIdleCheckTimestamp = MonotonicClock.elapsedMillis();
-		periodicCheckTimer = vertx.setPeriodic(PERIODIC_CHECK_INTERVAL, this::periodicCheck);
+			upstreamClient = vertx.createNetClient(new NetClientOptions()
+					.setSsl(false)
+					.setConnectTimeout(UPSTREAM_SOCKET_CONNECT_TIMEOUT)
+					.setTcpKeepAlive(true)
+					.setIdleTimeout(UPSTREAM_SOCKET_IDLE_TIMEOUT)
+					.setIdleTimeoutUnit(TimeUnit.SECONDS)
+					.setReceiveBufferSize(RECEIVE_BUFFER_SIZE));
 
-		running = true;
-		return connect().andThen(ar -> {
-			if (ar.succeeded()) {
-				log.debug("Proxy session {} started", servicePeerId);
-			} else {
-				running = false;
-				vertx.cancelTimer(periodicCheckTimer);
-				periodicCheckTimer = 0;
-				log.error("Proxy session {} failed to start", servicePeerId, ar.cause());
-			}
+			lastIdleCheckTimestamp = MonotonicClock.elapsedMillis();
+			periodicCheckTimer = context.setPeriodic(PERIODIC_CHECK_INTERVAL, this::periodicCheck);
+
+			running = true;
+			return connect().andThen(ar -> {
+				if (ar.succeeded()) {
+					if (running)
+						log.debug("Proxy session {} started", servicePeerId);
+				} else {
+					running = false;
+					cancelTimers();
+					log.error("Proxy session {} failed to start", servicePeerId, ar.cause());
+				}
+			});
 		});
 	}
 
-	@Override
-	protected Future<Void> undeploy() {
-		if (!running)
-			return Future.succeededFuture();
+	Future<Void> stop() {
+		return context.call(() -> {
+			if (stopFuture != null)
+				return stopFuture;
 
-		Vertx vertx = requireInitialized(this.vertx, "vertx");
-		NetClient proxyClient = requireInitialized(this.proxyClient, "proxyClient");
-		NetClient upstreamClient = requireInitialized(this.upstreamClient, "upstreamClient");
+			log.debug("Stopping proxy session {}", servicePeerId);
+			running = false;
+			cancelTimers();
 
-		log.debug("Stopping proxy session {}", servicePeerId);
-		running = false;
+			List.copyOf(connections.connections()).forEach(c -> c.close(true));
+			connections.clear();
 
-		vertx.cancelTimer(periodicCheckTimer);
-		periodicCheckTimer = 0;
-
-		List.copyOf(connections.connections()).forEach(c -> c.close(true));
-		connections.clear();
-
-		if (connected) {
-			connected = false;
-			endpoint = null;
-			namedEndpoint = null;
-			runOnContext(unused -> {
+			if (connected) {
+				connected = false;
+				endpoint = null;
+				namedEndpoint = null;
 				ConnectionStatusListener listener = connectionStatusListener;
 				if (listener != null)
-					listener.disconnected();
+					context.defer(listener::disconnected);
+			}
+			connectionStatusListener = null;
+
+			NetClient proxy = this.proxyClient;
+			NetClient upstream = this.upstreamClient;
+			this.proxyClient = null;
+			this.upstreamClient = null;
+
+			List<Future<Void>> closeFutures = new ArrayList<>(2);
+			if (proxy != null)
+				closeFutures.add(proxy.close());
+			if (upstream != null)
+				closeFutures.add(upstream.close());
+
+			Future<Void> closing = closeFutures.isEmpty()
+					? context.succeededFuture()
+					: context.onContext(Future.join(closeFutures)).mapEmpty();
+
+			stopFuture = closing.andThen(ar -> {
+				destroyCrypto();
+				if (ar.succeeded())
+					log.debug("Proxy session {} stopped", servicePeerId);
+				else
+					log.error("Proxy session {} failed to stop", servicePeerId, ar.cause());
 			});
+			return stopFuture;
+		});
+	}
+
+	private void destroyCrypto() {
+		if (sessionContext != null) {
+			sessionContext.close();
+			sessionContext = null;
 		}
 
-		return Future.join(proxyClient.close(), upstreamClient.close())
-				.andThen(ar -> {
-					this.proxyClient = null;
-					this.upstreamClient = null;
+		peerContext.close();
 
-					if (ar.succeeded())
-						log.debug("Proxy session {} stopped", servicePeerId);
-					else
-						log.error("Proxy session {} failed to stop", servicePeerId, ar.cause());
-				}).mapEmpty();
+		if (clientSessionKeyPair != null) {
+			clientSessionKeyPair.privateKey().destroy();
+			clientSessionKeyPair = null;
+		}
+
+		deviceIdentity.destroy();
+	}
+
+	private void cancelTimers() {
+		if (periodicCheckTimer != NO_TIMER) {
+			context.cancelTimer(periodicCheckTimer);
+			periodicCheckTimer = NO_TIMER;
+		}
+		cancelReconnectTimer();
+		cancelDanglingTimer();
+	}
+
+	private void cancelReconnectTimer() {
+		if (reconnectTimer != NO_TIMER) {
+			context.cancelTimer(reconnectTimer);
+			reconnectTimer = NO_TIMER;
+		}
+	}
+
+	private void cancelDanglingTimer() {
+		if (danglingTimer != NO_TIMER) {
+			context.cancelTimer(danglingTimer);
+			danglingTimer = NO_TIMER;
+		}
 	}
 
 	private void periodicCheck(@SuppressWarnings("unused") long timerId) {
@@ -333,13 +399,14 @@ class ProxySession extends BosonVerticle {
 		// Claim the interval before the announce is dispatched: the periodic check runs while the
 		// announce is still in flight and would otherwise fire a duplicate on every tick.
 		lastAnnounceTimestamp = now;
-		node.announcePeer(peerInfo).thenRun(() ->
-			log.info("Session {} peer info announced", servicePeerId)
-		).exceptionally(e -> {
-			log.error("Session {} failed to announce peer info", servicePeerId, e);
-			// retry after 1 minute
-			lastAnnounceTimestamp = now - RE_ANNOUNCE_INTERVAL + 60000;
-			return null;
+		context.toFuture(node.announcePeer(peerInfo)).onComplete(ar -> {
+			if (ar.succeeded()) {
+				log.info("Session {} peer info announced", servicePeerId);
+			} else {
+				log.error("Session {} failed to announce peer info", servicePeerId, ar.cause());
+				// retry after 1 minute
+				lastAnnounceTimestamp = now - RE_ANNOUNCE_INTERVAL + 60000;
+			}
 		});
 	}
 
@@ -348,6 +415,7 @@ class ProxySession extends BosonVerticle {
 		endpoint = null;
 		namedEndpoint = null;
 		danglingTimestamp = 0;
+		cancelDanglingTimer();
 	}
 
 	private boolean needsNewConnection() {
@@ -370,10 +438,10 @@ class ProxySession extends BosonVerticle {
 		if (config.getServiceHost() == null || config.getServicePort() == 0) {
 			Node node = requireInitialized(this.node, "node");
 			log.info("Looking up service peer {} ...", config.getServicePeerId());
-			return ContextualFuture.toVertxFuture(node.findPeer(config.getServicePeerId())).compose(p -> {
+			return context.toFuture(node.findPeer(config.getServicePeerId())).compose(p -> {
 				if (p.isEmpty()) {
 					log.error("Service peer not found {}", config.getServicePeerId());
-					return Future.failedFuture("Service peer not found: " + config.getServicePeerId());
+					return context.failedFuture("Service peer not found: " + config.getServicePeerId());
 				}
 
 				PeerInfo peer = p.get();
@@ -382,36 +450,43 @@ class ProxySession extends BosonVerticle {
 					endpoint = Configuration.parseServiceEndpoint(peer.getEndpoint());
 				} catch (IllegalArgumentException e) {
 					log.error("Service peer endpoint {} is invalid", peer.getEndpoint());
-					return Future.failedFuture("Service peer endpoint is invalid: " + peer.getEndpoint());
+					return context.failedFuture("Service peer endpoint is invalid: " + peer.getEndpoint());
 				}
 
 				SocketAddress addr = SocketAddress.inetSocketAddress(endpoint.getPort(), endpoint.getHostString());
-				return Future.succeededFuture(addr);
+				return context.succeededFuture(addr);
 			});
 		} else {
 			SocketAddress addr = SocketAddress.inetSocketAddress(config.getServicePort(), config.getServiceHost());
-			return Future.succeededFuture(addr);
+			return context.succeededFuture(addr);
 		}
 	}
 
 	private Future<Void> connect() {
-		Vertx vertx = requireInitialized(this.vertx, "vertx");
 		// Count this dial as pending until it settles, so needsNewConnection() won't launch a
 		// redundant CONNECT (or exceed maxConnections) while it is in flight.
 		pendingConnects++;
 		return resolveServicePeer().compose(addr -> {
+			if (!running || proxyClient == null)
+				return context.failedFuture("Proxy session is not running");
 			this.serviceAddress = addr;
 			log.debug("Creating new proxy connection to service {}@{} ...", servicePeerId, serviceAddress);
-			return requireInitialized(proxyClient, "proxyClient").connect(serviceAddress);
+			return context.onContext(proxyClient.connect(serviceAddress));
 		}).andThen(ar -> {
 			pendingConnects--;
 			if (ar.succeeded()) {
+				if (!running) {
+					ar.result().close();
+					return;
+				}
 				long connectionId = nextConnectionId++;
 				log.info("Created new proxy connection {} to service {}@{}", connectionId, servicePeerId, serviceAddress);
-				ProxyConnection connection = new ProxyConnection(connectionId,
-						requireInitialized(vertxContext, "vertxContext"), peerContext, sessionContext, ar.result(), connectionHandler);
+				ProxyConnection connection = new ProxyConnection(context, connectionId,
+						peerContext, sessionContext, ar.result(), connectionHandler);
 				connections.add(connection);	// starts idle until it relays
 			} else {
+				if (!running)
+					return;
 				connectFailures++;
 				if (log.isDebugEnabled())
 					log.error("Create new proxy connection to service {}@{} failed({})",
@@ -420,17 +495,20 @@ class ProxySession extends BosonVerticle {
 					log.error("Create new proxy connection to service {}@{} failed({}): {}",
 							servicePeerId, serviceAddress, connectFailures, ar.cause().getMessage());
 
-				if (running) {
-					int reconnectDelay = Math.min(connectFailures * 5, 60) * 1000;
-					vertx.setTimer(reconnectDelay, unused -> {
-						if (needsNewConnection())
-							connect();
-					});
-				}
+				scheduleReconnect();
 			}
-		}).recover(e ->
-				Future.succeededFuture()
-		).mapEmpty();
+		}).<Void>mapEmpty().recover(e -> context.succeededFuture());
+	}
+
+	private void scheduleReconnect() {
+		if (!running || reconnectTimer != NO_TIMER)
+			return;
+		long reconnectDelay = Math.min(connectFailures * 5L, 60L) * 1000L;
+		reconnectTimer = context.setTimer(reconnectDelay, unused -> {
+			reconnectTimer = NO_TIMER;
+			if (needsNewConnection())
+				connect();
+		});
 	}
 
 	private void connectionChallengeHandler(ProxyConnection connection, byte[] challenge) {
@@ -481,7 +559,7 @@ class ProxySession extends BosonVerticle {
 			tryAnnouncePeer();
 		}
 
-		runOnContext(unused -> {
+		context.defer(() -> {
 			ConnectionStatusListener listener = connectionStatusListener;
 			if (listener != null)
 				listener.connected();
@@ -493,10 +571,11 @@ class ProxySession extends BosonVerticle {
 	private void connectionOpenHandler(@SuppressWarnings("unused") ProxyConnection connection) {
 		connectFailures = 0;
 		danglingTimestamp = 0;
+		cancelReconnectTimer();
+		cancelDanglingTimer();
 	}
 
 	private void connectionClosedHandler(ProxyConnection connection) {
-		Vertx vertx = requireInitialized(this.vertx, "vertx");
 		connections.remove(connection);	// keeps inFlight accurate even if torn down while relaying
 		if (!running)
 			return;
@@ -506,17 +585,18 @@ class ProxySession extends BosonVerticle {
 				return;
 			log.warn("Proxy session {} is dangling ...", servicePeerId);
 			danglingTimestamp = MonotonicClock.elapsedMillis();
-			vertx.setTimer(STOP_DELAY, unused -> {
+			cancelDanglingTimer();
+			danglingTimer = context.setTimer(STOP_DELAY, unused -> {
+				danglingTimer = NO_TIMER;
 				if (running && danglingTimestamp > 0 && MonotonicClock.elapsedMillis() - danglingTimestamp >= STOP_DELAY) {
 					log.info("Proxy session {} disconnected, reset session to reconnect", servicePeerId);
 					boolean wasConnected = connected;
 					reset();
-					if (wasConnected)
-						runOnContext(v -> {
-							ConnectionStatusListener listener = connectionStatusListener;
-							if (listener != null)
-								listener.disconnected();
-						});
+					if (wasConnected) {
+						ConnectionStatusListener listener = connectionStatusListener;
+						if (listener != null)
+							context.defer(listener::disconnected);
+					}
 					if (needsNewConnection())
 						connect();
 				}
@@ -536,30 +616,6 @@ class ProxySession extends BosonVerticle {
 		idleTimestamp = 0;
 		if (needsNewConnection())
 			connect();
-	}
-
-	public Future<Void> close() {
-		if (running)
-			throw new IllegalStateException("Proxy session is still running");
-
-		connectionStatusListener = null;
-
-		if (sessionContext != null) {
-			sessionContext.close();
-			sessionContext = null;
-		}
-
-		peerContext.close();
-
-		if (clientSessionKeyPair != null) {
-			clientSessionKeyPair.privateKey().destroy();
-			clientSessionKeyPair = null;
-		}
-
-		deviceIdentity.destroy();
-
-		log.debug("Proxy session {} closed", servicePeerId);
-		return Future.succeededFuture();
 	}
 
 	private static <T> T requireInitialized(@Nullable T obj, String name) {
