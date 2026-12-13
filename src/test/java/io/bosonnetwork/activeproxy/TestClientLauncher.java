@@ -22,7 +22,7 @@ public class TestClientLauncher {
 			if (map.containsKey("service")) {
 				@SuppressWarnings("unchecked")
 				Map<String, Object> service = (Map<String, Object>) map.get("service");
-				service.put("host", Objects.requireNonNull(AddressUtils.getDefaultRouteAddress(Inet4Address.class)).getHostAddress());
+				service.put("host", Objects.requireNonNull(AddressUtils.getDefaultNetworkAddress(Inet4Address.class)).getHostAddress());
 			}
 			return Configuration.fromMap(map);
 		} catch (Exception e) {
