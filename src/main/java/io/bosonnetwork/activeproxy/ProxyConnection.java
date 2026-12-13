@@ -24,7 +24,6 @@ package io.bosonnetwork.activeproxy;
 
 import java.util.Objects;
 
-import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.net.NetSocket;
@@ -37,6 +36,7 @@ import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.CryptoBox;
 import io.bosonnetwork.crypto.Random;
 import io.bosonnetwork.utils.MonotonicClock;
+import io.bosonnetwork.vertx.VertxContext;
 
 /**
  * A single multiplexing connection between this client and the Active Proxy super node.
@@ -67,7 +67,7 @@ class ProxyConnection {
 	private static final int DISCONNECT_CONFIRMS = 3;
 
 	private final long id;
-	private final Context vertxContext;
+	private final VertxContext context;
 	private final CryptoContext peerContext;
 	private @Nullable CryptoContext sessionContext;
 	private final ProxyConnectionHandler handler;
@@ -178,10 +178,10 @@ class ProxyConnection {
 		public abstract boolean accept(PacketType type);
 	}
 
-	protected ProxyConnection(long id, Context vertxContext, CryptoContext peerContext, @Nullable CryptoContext sessionContext,
+	protected ProxyConnection(VertxContext context, long id, CryptoContext peerContext, @Nullable CryptoContext sessionContext,
 							  NetSocket proxySocket, ProxyConnectionHandler handler) {
+		this.context = Objects.requireNonNull(context, "context");
 		this.id = id;
-		this.vertxContext = vertxContext;
 		this.peerContext = peerContext;
 		this.sessionContext = sessionContext;
 		this.handler = handler;
@@ -431,7 +431,7 @@ class ProxyConnection {
 		// (rather than in the async callback below) ensures a DISCONNECT that races the upstream
 		// CONNECT keeps its confirmation instead of having it wiped by a late callback.
 		disconnectConfirms = 0;
-		vertxContext.runOnContext(v -> handler.busy(this));
+		context.defer(() -> handler.busy(this));
 		log.debug("Connection {} connecting to the upstream...", id);
 		handler.connectUpstream().andThen(ar -> {
 			if (ar.succeeded()) {
@@ -440,7 +440,7 @@ class ProxyConnection {
 				connectUpstream(socket);
 			} else {
 				state = State.Idling;
-				vertxContext.runOnContext(v -> handler.idle(this));
+				context.defer(() -> handler.idle(this));
 				log.error("Connection {} failed to connect to upstream: {}", id, ar.cause().getMessage());
 			}
 			sendConnectAck(ar.succeeded());
@@ -571,7 +571,7 @@ class ProxyConnection {
 			log.trace("Connection {} disconnect confirmed, changing state to idle", id);
 			state = State.Idling;
 			disconnectConfirms = 0;
-			vertxContext.runOnContext(v -> handler.idle(this));
+			context.defer(() -> handler.idle(this));
 		}
 	}
 
@@ -590,7 +590,7 @@ class ProxyConnection {
 
 	public Future<Void> close(boolean silent) {
 		if (state == State.Closed)
-			return Future.succeededFuture();
+			return context.succeededFuture();
 
 		state = State.Closed;
 
@@ -623,9 +623,9 @@ class ProxyConnection {
 		stickyBuffer = null;
 
 		if (!silent)
-			vertxContext.runOnContext(v -> handler.close(this));
+			context.defer(() -> handler.close(this));
 
-		return Future.succeededFuture();
+		return context.succeededFuture();
 	}
 
 	public Future<Void> close() {
